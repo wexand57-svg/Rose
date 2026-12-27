@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Для тебя</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0d0206;
+    touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  h1{position:fixed;left:0;right:0;top:9%;text-align:center;padding:0 16px;pointer-events:none;white-space:pre-line;
+    font:300 clamp(20px,6.4vw,34px)/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    letter-spacing:.04em;color:#ffe9ef;text-shadow:0 0 18px rgba(255,90,130,.55);
+    animation:in 1.6s ease both}
+  @keyframes in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<h1 id="title"></h1>
+
+<script>
+"use strict";
+/* ================= НАСТРОЙКИ ================= */
+const CONFIG = {
+  title: "Лера, я люблю тебя,\nспасибо, что ты есть ❤️",
+  chars: "0123456789",   // или имя/фраза: "АНЯ♥"
+  order: "random",       // "random" — вперемешку, "text" — строка читается по горизонтали
+  bloomSec: 4.2,         // раскрытие бутона
+  breakAt: 10.5,         // начало распада
+  breakSec: 3.0,         // длительность распада
+  fullscreen: true       // полноэкранный режим (Telegram 8.0+)
+};
+
+/* ================= CANVAS ================= */
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const titleEl = document.getElementById("title");
+titleEl.textContent = CONFIG.title;
+
+const GLYPHS = Array.from(CONFIG.chars.replace(/\s+/g, "") || "01");
+const SHADES = 20, HUES = 4;
+let W, H, DPR, CELL_W, CELL_H, COLS, ROWS, SCALE, CX, CY;
+let zbuf, shadeBuf, hueBuf, glyphMap, atlas, AW, AH, bg;
+let topInset = 0;
+
+/* ================= ГЕОМЕТРИЯ РОЗЫ =================
+   Отдельные лепестки по золотому углу: k = 0 (сердцевина) … 1 (внешние).
+   u — от основания к краю лепестка, v — поперёк лепестка */
+const PETALS = 23, NU = 50, NV = 54, N = PETALS * NU * NV;
+const PX = new Float32Array(N), PY = new Float32Array(N), PZ = new Float32Array(N);
+
+let builtOpen = -1;
+function build(open) {                      // open: 0 = бутон, 1 = раскрыт
+  if (Math.abs(open - builtOpen) < 0.0005) return;
+  builtOpen = open;
+  let n = 0;
+  for (let p = 0; p < PETALS; p++) {
+    const k = p / (PETALS - 1);
+    const o = clamp(open * 1.45 - (1 - k) * 0.45);      // внешние раскрываются первыми
+    const azimuth = p * 2.39996;
+    const len = (0.55 + 0.68 * Math.pow(k, 0.8)) * (1 + 0.07 * Math.sin(p * 5.3));
+    const lean = 0.04 + (0.08 + 1.05 * k * k) * o - 0.16 * (1 - o) * k;  // наклон от вертикали
+    const curl = 0.95 * k * k * o;                      // отгиб края наружу
+    const half = 2.3 - 1.45 * Math.sqrt(k);             // угловая полуширина
+    const base = 0.55 + 0.9 * k;                        // выпуклость у основания
+    for (let j = 0; j < NV; j++) {
+      const v = j / (NV - 1) * 2 - 1;
+      const top = 1 - 0.46 * v * v * v * v - 0.05 * Math.exp(-v * v * 30);  // округлый край
+      let r = 0.01 + 0.1 * k, h = -0.12 * k, prev = 0;
+      for (let i = 0; i < NU; i++, n++) {
+        const u = i / (NU - 1) * top, du = u - prev; prev = u;
+        const beta = lean + (base - lean) * (1 - u) ** 2.4 + curl * u ** 5;
+        r += Math.sin(beta) * du * len * 0.82;
+        h += Math.cos(beta) * du * len * 0.82;
+        const a = azimuth + v * half * (0.3 + 0.7 * Math.sin(Math.min(1, u * 1.15) * Math.PI / 2));
+        const wave = 0.018 * k * Math.sin(v * 7 + p) * u * u;
+        const rr = r * (1 + 0.07 * v * v + 0.34 * v * (1 - k) ** 2) + wave;  // в центре — спираль
+        PX[n] = rr * Math.sin(a);
+        PY[n] = h + wave;
+        PZ[n] = rr * Math.cos(a);
+      }
+    }
+  }
+}
+
+/* ================= АТЛАС СИМВОЛОВ ================= */
+const PALETTES = [ // тень → средний тон → свет
+  [[48,0,14],  [150,8,45],   [255,80,120]],   // рубин (внешние)
+  [[60,0,20],  [184,14,62],  [255,118,156]],  // малиновый
+  [[82,4,32],  [224,36,92],  [255,166,190]],  // ярко-розовый
+  [[110,20,30],[236,82,84],  [255,218,150]]   // золотистая сердцевина
+];
+const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+
+function makeAtlas() {
+  AW = Math.ceil(CELL_W * DPR); AH = Math.ceil(CELL_H * DPR);
+  atlas = document.createElement("canvas");
+  atlas.width = AW * GLYPHS.length; atlas.height = AH * SHADES * HUES;
+  const a = atlas.getContext("2d");
+  a.textAlign = "center"; a.textBaseline = "middle";
+  a.font = `700 ${Math.round(AH * 1.02)}px ui-monospace,Menlo,Consolas,monospace`;
+  for (let h = 0; h < HUES; h++) for (let s = 0; s < SHADES; s++) {
+    const t = s / (SHADES - 1), p = PALETTES[h];
+    const col = t < 0.55 ? mix(p[0], p[1], t / 0.55) : mix(p[1], p[2], (t - 0.55) / 0.45);
+    // мягкая подложка под цифрами делает лепестки объёмными
+    a.fillStyle = `rgba(${mix([13,2,6], col, 0.62)},0.62)`;
+    a.fillRect(0, (h * SHADES + s) * AH, atlas.width, AH);
+    a.fillStyle = `rgb(${mix(col, [255,235,240], 0.12 + 0.25 * t)})`;
+    GLYPHS.forEach((g, i) => a.fillText(g, i * AW + AW / 2, (h * SHADES + s) * AH + AH / 2, AW * 1.1));
+  }
+}
+
+/* ================= РАЗМЕРЫ ================= */
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth || 360; H = window.innerHeight || 640;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  SCALE = Math.min(W * 0.47, H * 0.33);
+  CELL_W = Math.max(3.6, SCALE / 52); CELL_H = CELL_W * 1.25;
+  CX = W / 2; CY = H * 0.55;
+  COLS = Math.ceil(W / CELL_W); ROWS = Math.ceil(H / CELL_H);
+  const n = COLS * ROWS;
+  zbuf = new Float32Array(n); shadeBuf = new Uint8Array(n); hueBuf = new Uint8Array(n);
+  glyphMap = new Uint16Array(n);
+  for (let r = 0, i = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++, i++)
+      glyphMap[i] = CONFIG.order === "text" ? (c + r * 2) % GLYPHS.length
+                                            : (Math.random() * GLYPHS.length) | 0;
+  makeAtlas();
+
+  bg = ctx.createRadialGradient(CX, CY, 0, CX, CY, Math.max(W, H) * 0.7);
+  bg.addColorStop(0, "#3a0716"); bg.addColorStop(0.4, "#1e030c"); bg.addColorStop(1, "#0a0104");
+  titleEl.style.top = Math.max(topInset + 18, H * 0.09) + "px";
+  if (shards) restart();
+}
+
+/* ================= РЕНДЕР В Z-БУФЕР ================= */
+const LIGHT = (() => { const v = [-0.45, 0.65, 0.62], l = Math.hypot(...v); return v.map(a => a / l); })();
+
+function rasterize(rot, tilt, zoom) {
+  zbuf.fill(-1e9);
+  const cr = Math.cos(rot), sr = Math.sin(rot), ct = Math.cos(tilt), st = Math.sin(tilt);
+  const S = SCALE * zoom;
+  for (let p = 0, k = 0; p < PETALS; p++) {
+    const layer = p / (PETALS - 1);
+    const hue = layer < 0.2 ? 3 : layer < 0.45 ? 2 : layer < 0.75 ? 1 : 0;
+    for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++, k++) {
+      // поворот вокруг оси цветка + наклон к зрителю
+      const x0 = PX[k], y0 = PY[k] - 0.34, z0 = PZ[k];
+      const x = x0 * cr + z0 * sr, z1 = z0 * cr - x0 * sr;
+      const y = y0 * ct - z1 * st, z = y0 * st + z1 * ct;
+      const persp = 3.6 / (3.6 - z);
+      const col = ((CX + x * S * persp) / CELL_W) | 0;
+      const row = ((CY - y * S * persp) / CELL_H) | 0;
+      if (col < 0 || col >= COLS || row < 0 || row >= ROWS) continue;
+      const cell = row * COLS + col;
+      if (z <= zbuf[cell]) continue;
+      zbuf[cell] = z;
+
+      // нормаль из соседних точек поверхности
+      const a = i > 0 ? k - 1 : k + 1, b = j > 0 ? k - NU : k + NU;
+      const ux = PX[k] - PX[a], uy = PY[k] - PY[a], uz = PZ[k] - PZ[a];
+      const vx = PX[k] - PX[b], vy = PY[k] - PY[b], vz = PZ[k] - PZ[b];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const rx = nx * cr + nz * sr, rz1 = nz * cr - nx * sr;
+      const ry = ny * ct - rz1 * st, rz = ny * st + rz1 * ct;
+      const len = Math.hypot(rx, ry, rz) || 1;
+      const sign = rz < 0 ? -1 : 1;                       // двусторонние лепестки
+      const diff = Math.max(0, sign * (rx * LIGHT[0] + ry * LIGHT[1] + rz * LIGHT[2]) / len);
+      const rim = (1 - Math.min(1, Math.abs(rz) / len)) ** 3;
+      const u = i / (NU - 1), av = Math.abs(j / (NV - 1) * 2 - 1);
+      const edge = Math.max(0, u - 0.86) * 3.4 + Math.max(0, av - 0.9) * 2.2;  // светлая кромка
+      const lum = 0.03 + 0.34 * diff + 0.14 * rim + 0.3 * u * u * u + edge;
+      shadeBuf[cell] = Math.min(SHADES - 1, Math.max(0, (lum * (SHADES - 1)) | 0));
+      hueBuf[cell] = hue;
+    }
+  }
+  // тень под перекрывающими лепестками — слои читаются отчётливее
+  for (let r = 1; r < ROWS - 1; r++) for (let c = 1; c < COLS - 1; c++) {
+    const i = r * COLS + c, z = zbuf[i];
+    if (z < -1e8) continue;
+    const near = Math.max(zbuf[i - 1], zbuf[i + 1], zbuf[i - COLS], zbuf[i + COLS]);
+    if (near - z > 0.05) shadeBuf[i] = (shadeBuf[i] * 0.25) | 0;
+  }
+}
+
+function glyph(g, hue, shade, x, y) {
+  ctx.drawImage(atlas, g * AW, (hue * SHADES + shade) * AH, AW, AH, x, y, CELL_W, CELL_H);
+}
+
+/* ================= ФОН ================= */
+const dust = Array.from({ length: 28 }, () => ({
+  x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.5,
+  v: 0.004 + Math.random() * 0.012, p: Math.random() * 6.28
+}));
+function background(t) {
+  ctx.globalAlpha = 1; ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#ff9ab4";
+  for (const d of dust) {
+    const y = (((d.y - t * d.v) % 1) + 1) % 1;
+    ctx.globalAlpha = 0.1 + 0.12 * (1 + Math.sin(t * 0.8 + d.p));
+    ctx.beginPath(); ctx.arc(d.x * W + Math.sin(t * 0.3 + d.p) * 12, y * H, d.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ================= РАСПАД ================= */
+let shards = null;
+function shatter() {
+  shards = [];
+  for (let r = 0, i = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++, i++) {
+    if (zbuf[i] < -1e8) continue;
+    const x = c * CELL_W, y = r * CELL_H, ang = Math.atan2(y - CY, x - CX) + (Math.random() - 0.5) * 1.2;
+    const sp = 8 + Math.random() * 45;
+    shards.push({
+      x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 10 - Math.random() * 25,
+      g: glyphMap[i], h: hueBuf[i], s: shadeBuf[i],
+      delay: ((y - CY) / SCALE + 1) * 0.25 + Math.random() * 0.35, p: Math.random() * 6.28
+    });
+  }
+}
+function drawShards(e) {
+  for (const p of shards) {
+    const t = Math.max(0, e - p.delay);
+    const life = 1 - t / (CONFIG.breakSec - 1);
+    if (life <= 0) continue;
+    ctx.globalAlpha = life * life;
+    glyph(p.g, p.h, p.s,
+      p.x + p.vx * t + Math.sin(t * 2.5 + p.p) * 9 * t,
+      p.y + p.vy * t + 14 * t * t);
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ================= ЦИКЛ ================= */
+let start = performance.now();
+const ease = t => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+const clamp = v => Math.min(1, Math.max(0, v));
+
+function restart() { start = performance.now(); shards = null; }
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  let t = Math.max(0, (now - start) / 1000);
+  if (t >= CONFIG.breakAt + CONFIG.breakSec) { restart(); t = 0; }
+  background(now / 1000);
+
+  if (t >= CONFIG.breakAt && shards) { drawShards(t - CONFIG.breakAt); return; }
+
+  const open = ease(clamp(t / CONFIG.bloomSec));
+  build(open);
+  rasterize(-0.9 + t * 0.16, 0.55 + 0.36 * open, 0.8 + 0.2 * open + Math.sin(t * 1.4) * 0.006);
+  if (t >= CONFIG.breakAt) { shatter(); drawShards(0); return; }
+
+  // лёгкое мерцание цифр
+  for (let n = 0; n < 12; n++) if (CONFIG.order === "random")
+    glyphMap[(Math.random() * glyphMap.length) | 0] = (Math.random() * GLYPHS.length) | 0;
+
+  ctx.globalAlpha = clamp(t / 0.9);
+  for (let r = 0, i = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++, i++)
+    if (zbuf[i] > -1e8) glyph(glyphMap[i], hueBuf[i], shadeBuf[i], c * CELL_W, r * CELL_H);
+  ctx.globalAlpha = 1;
+}
+
+/* ================= TELEGRAM ================= */
+function initTelegram() {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (!tg || !tg.initData && tg.platform === "unknown") return;   // открыто в обычном браузере
+  const at = v => tg.isVersionAtLeast && tg.isVersionAtLeast(v);
+  tg.ready(); tg.expand();
+  if (at("6.1")) { tg.setHeaderColor("#0d0206"); tg.setBackgroundColor("#0d0206"); }
+  if (at("7.10")) tg.setBottomBarColor("#0d0206");
+  if (at("7.7")) tg.disableVerticalSwipes();
+  const insets = () => {
+    topInset = ((tg.safeAreaInset || {}).top || 0) + ((tg.contentSafeAreaInset || {}).top || 0);
+    resize();
+  };
+  if (at("8.0")) {
+    tg.onEvent("safeAreaChanged", insets);
+    tg.onEvent("contentSafeAreaChanged", insets);
+    tg.onEvent("fullscreenChanged", insets);
+    if (CONFIG.fullscreen && /^(ios|android)/.test(tg.platform)) tg.requestFullscreen();
+  }
+  insets();
+}
+
+/* ================= СТАРТ ================= */
+let resizeTimer;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resize, 120); });
+window.addEventListener("pointerdown", () => {
+  restart();
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.1") && tg.HapticFeedback)
+    tg.HapticFeedback.impactOccurred("light");
+});
+resize();
+requestAnimationFrame(frame);
+
+// SDK грузится асинхронно: если telegram.org недоступен, роза всё равно покажется
+const sdk = document.createElement("script");
+sdk.src = "https://telegram.org/js/telegram-web-app.js";
+sdk.onload = initTelegram;
+document.head.appendChild(sdk);
+</script>
+</body>
+</html>
